@@ -19,7 +19,7 @@ import { createRoutine } from "../../routines/create.js";
 import { parseConnectionRequired } from "../../connections/connection-required.js";
 import { listRoutinesWithLastRun } from "../../routines/list.js";
 import { type ActionTraceNode, listRoutineRuns, readRoutineRun } from "../../routines/runs.js";
-import { updateRoutine } from "../../routines/update.js";
+import { changeRoutine, updateRoutine } from "../../routines/update.js";
 import { systemRoutineOf, systemRoutineRefusal } from "../../routines/system-routine.js";
 
 interface CreateRoutineBody {
@@ -46,6 +46,7 @@ const MAX_ROUTINE_KEY_LENGTH = 200;
 interface UpdateRoutineBody {
   name?: string;
   enabled?: boolean;
+  args?: Record<string, unknown>;
 }
 
 /**
@@ -232,32 +233,54 @@ export function routinesRoutes(deps: ApiDeps): Hono {
     return c.json(inserted ? publicRoutineRow(inserted) : inserted, 201);
   });
 
-  // The dashboard only toggles and renames, so PATCH accepts just those two
-  // fields and needs none of POST's trigger, action or args validation.
+  // The dashboard toggles and renames, and a repair can replace the stored
+  // arguments. Args meet the same action validation as creation; trigger and
+  // action changes stay with the agent tool.
   app.patch("/routines/:id", async (c) => {
     const id = c.req.param("id");
     const body = await c.req.json<UpdateRoutineBody>().catch(() => ({}) as UpdateRoutineBody);
 
-    const unsupported = Object.keys(body).filter((key) => key !== "name" && key !== "enabled");
+    const unsupported = Object.keys(body).filter(
+      (key) => key !== "name" && key !== "enabled" && key !== "args",
+    );
     if (unsupported.length > 0) {
       return c.json(
-        { error: `Only name and enabled can be updated (got ${unsupported.join(", ")})` },
+        { error: `Only name, enabled and args can be updated (got ${unsupported.join(", ")})` },
         400,
       );
     }
 
-    if (body.name === undefined && body.enabled === undefined) {
+    if (body.name === undefined && body.enabled === undefined && body.args === undefined) {
       return c.json({ error: "No fields to update" }, 400);
     }
 
-    const result = await updateRoutine(
-      { routines: deps.routinesRepo, engine: deps.routineEngine },
-      id,
-      {
-        ...(body.name !== undefined ? { name: body.name } : {}),
-        ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
-      },
-    );
+    const changes = {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+    };
+    const result =
+      body.args === undefined
+        ? await updateRoutine(
+            { routines: deps.routinesRepo, engine: deps.routineEngine },
+            id,
+            changes,
+          )
+        : await changeRoutine(
+            {
+              routines: deps.routinesRepo,
+              engine: deps.routineEngine,
+              actionRegistry: deps.actionRegistry,
+              resolveOneOffDate: (trigger) =>
+                resolveOneOffDate(trigger, () => resolveGuardianTimezone(deps.settingsRepo)),
+              hasTriggerType: (type) => deps.routineEngine.hasProvider(type),
+              eventAccountFor: deps.eventAccountFor,
+              serviceEvents: deps.serviceEvents,
+              isTaskChat: async (chatId) => isTaskChat(await deps.webchatRepo.getSession(chatId)),
+            },
+            id,
+            { ...changes, args: body.args },
+            { kind: "person" },
+          );
     if (result.status === "not-found") return c.json({ error: "Routine not found" }, 404);
     if (result.status === "refused") return c.json({ error: result.error }, 400);
     const [updated] = await deps.db.select().from(routines).where(eq(routines.id, id));

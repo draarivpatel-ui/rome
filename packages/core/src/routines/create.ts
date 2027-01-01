@@ -477,13 +477,8 @@ export async function createRoutine(
   }
   // Checked ahead of the shape so the error names the remedy.
   const raw = (rawInput ?? {}) as { args?: unknown; trigger?: { type?: unknown } };
-  if (Array.isArray(raw.args)) {
-    return {
-      status: "error",
-      error:
-        "args must be a single object — fan-out is unsupported; create one routine per argument set instead",
-    };
-  }
+  const checkedArgs = checkRoutineArgs(raw.args);
+  if (!checkedArgs.ok) return { status: "error", error: checkedArgs.error };
   const triggerType = raw.trigger?.type;
   if (typeof triggerType === "string" && deps.hasTriggerType && !deps.hasTriggerType(triggerType)) {
     return {
@@ -585,6 +580,25 @@ export async function createRoutine(
 
 /** A check's outcome: the value to store, or why it is refused. */
 export type Checked<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** Whether a caller's stored arguments are one object, by the same shape rule
+ * creation parses. The array case names the fan-out remedy instead of reporting
+ * it as a malformed record. */
+export function checkRoutineArgs(rawArgs: unknown): Checked<Record<string, unknown> | undefined> {
+  if (Array.isArray(rawArgs)) {
+    return {
+      ok: false,
+      error:
+        "args must be a single object — fan-out is unsupported; create one routine per argument set instead",
+    };
+  }
+  const parsed = createRoutineInputSchema.shape.args.safeParse(rawArgs);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return { ok: false, error: `args: ${issue?.message ?? "invalid arguments"}` };
+  }
+  return { ok: true, value: parsed.data };
+}
 
 /** Whether a routine may run a call on every fire, by the rules a new routine
  * meets. Answers the call to save: the full action id, the account it means, and

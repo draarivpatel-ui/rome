@@ -11,10 +11,12 @@ import {
 } from "../db/repositories/routines.js";
 import {
   checkRoutineAction,
+  checkRoutineArgs,
   checkRoutineName,
   checkRoutineTrigger,
   type CreateRoutineDeps,
   type CreateRoutineInput,
+  type RoutineCreator,
 } from "./create.js";
 import { retiredEventError, retiredEventService } from "../events/retired-events.js";
 import type { RoutineEngine } from "./engine.js";
@@ -78,17 +80,19 @@ export async function updateRoutine(
   return { status: "updated", routine };
 }
 
-/** A change someone asks for: a new name, what the routine runs, or when. */
+/** A change someone asks for: a new name, whether it is on, what the routine
+ * runs, or when. */
 export interface RoutineChangeRequest {
   name?: string;
+  enabled?: boolean;
   actionName?: string;
   account?: string;
   args?: Record<string, unknown>;
   trigger?: CreateRoutineInput["trigger"];
 }
 
-/** Changes a routine's name, what it runs or when, each by the rules a new
- * routine meets. A routine of Rome's own is changed only where its record is.
+/** Changes a routine's name, whether it is on, what it runs or when, each by
+ * the rules a new routine meets. A routine of Rome's own is changed only where its record is.
  * A routine an app manages, or one core keeps in line with the Concierge's
  * records, keeps what it runs and when, a routine keeps the chat
  * it works for, and a task chat's routine keeps an action that names a chat. */
@@ -106,6 +110,7 @@ export async function changeRoutine(
     >,
   id: string,
   request: RoutineChangeRequest,
+  creator?: RoutineCreator,
 ): Promise<UpdateRoutineResult> {
   const row = await deps.routines.findById(id);
   if (!row) return { status: "not-found" };
@@ -134,19 +139,29 @@ export async function changeRoutine(
     if (!name.ok) return { status: "refused", error: name.error };
     changes.name = name.value;
   }
+  if (request.enabled !== undefined) changes.enabled = request.enabled;
   if (changesWhat) {
-    const args = request.args ?? routine.args;
+    let args = routine.args;
+    if (request.args !== undefined) {
+      const checked = checkRoutineArgs(request.args);
+      if (!checked.ok) return { status: "refused", error: checked.error };
+      args = checked.value ?? {};
+    }
     // Another action may be another service's, whose accounts are its own.
     const serviceOf = (actionName: string) => actionName.trim().split(":")[0];
     const sameService =
       request.actionName === undefined ||
       serviceOf(request.actionName) === serviceOf(routine.actionName);
     const account = request.account ?? (sameService ? routine.account : undefined);
-    const action = await checkRoutineAction(deps, {
-      actionName: request.actionName ?? routine.actionName,
-      account,
-      args,
-    });
+    const action = await checkRoutineAction(
+      deps,
+      {
+        actionName: request.actionName ?? routine.actionName,
+        account,
+        args,
+      },
+      creator,
+    );
     if (!action.ok) return { status: "refused", error: action.error };
     // Who may read what its fires say follows the chat it works for.
     const chat = chatNamedByArgs(action.value.actionName, args);

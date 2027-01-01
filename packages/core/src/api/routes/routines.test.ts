@@ -1033,6 +1033,82 @@ describe("Routines API", () => {
     expect(updated.enabled).toBe(false);
   });
 
+  it("repairs a legacy routine's arguments through PATCH", async () => {
+    const baseDeps = await buildTestDeps(testDb.db);
+    registerStubAction(baseDeps.actionRegistry, "needs_prompt", {
+      inputSchema: {
+        type: "object",
+        properties: { prompt: { type: "string" } },
+        required: ["prompt"],
+        additionalProperties: false,
+      },
+    });
+    const guardedApp = new Hono().route("/", routinesRoutes({ ...baseDeps, routineEngine }));
+    const id = await baseDeps.routinesRepo.create({
+      name: "legacy broken",
+      trigger: { type: "manual" },
+      actionName: "needs_prompt",
+      args: {},
+      enabled: false,
+    });
+
+    const invalid = await guardedApp.request(`/routines/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "renamed", enabled: true, args: {} }),
+    });
+    expect(invalid.status).toBe(400);
+    const invalidBody = (await invalid.json()) as { error: string };
+    expect(invalidBody.error).toContain(
+      'args do not satisfy the input schema for action "needs_prompt"',
+    );
+    expect(invalidBody.error).toContain("prompt");
+    const refusedRow = await baseDeps.routinesRepo.findById(id);
+    expect(refusedRow?.name).toBe("legacy broken");
+    expect(refusedRow?.enabled).toBe(false);
+    expect(refusedRow?.args).toEqual({});
+
+    const repaired = await guardedApp.request(`/routines/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true, args: { prompt: "fix the flaky test" } }),
+    });
+    expect(repaired.status).toBe(200);
+    const repairedBody = (await repaired.json()) as {
+      args: Record<string, unknown>;
+      enabled: boolean;
+    };
+    expect(repairedBody.args).toEqual({ prompt: "fix the flaky test" });
+    expect(repairedBody.enabled).toBe(true);
+    const repairedRow = await baseDeps.routinesRepo.findById(id);
+    expect(repairedRow?.enabled).toBe(true);
+    expect(repairedRow?.args).toEqual({
+      prompt: "fix the flaky test",
+    });
+  });
+
+  it("rejects PATCH args that are not a single object", async () => {
+    const repo = new RoutinesRepository(testDb.db);
+    const id = await repo.create({
+      name: "single object",
+      trigger: { type: "manual" },
+      actionName: "some_action",
+      args: { text: "before" },
+      enabled: false,
+    });
+
+    const res = await app.request(`/routines/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ args: [{ text: "after" }] }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain(
+      "args must be a single object",
+    );
+    expect((await repo.findById(id))?.args).toEqual({ text: "before" });
+  });
+
   it("rejects patch with no fields as 400", async () => {
     const create = await app.request("/routines", {
       method: "POST",
@@ -1505,6 +1581,66 @@ describe("Routines fire path", () => {
       body: JSON.stringify({ enabled: true }),
     });
     expect(harness.manualProvider.isActive(id)).toBe(true);
+  });
+
+  it("finishes a running routine with the arguments it started with", async () => {
+    let release!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const releaseAction = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const calls: { args: Record<string, unknown> }[] = [];
+    harness.actionRegistry.register({
+      config: {
+        name: "slow_message",
+        type: "system",
+        description: "slow test action",
+        complexity: "simple",
+        speed: "fast",
+        reliability: "high",
+        sideEffects: "read-only",
+      },
+      inputSchema: {
+        type: "object",
+        properties: { text: { type: "string" } },
+        required: ["text"],
+        additionalProperties: false,
+      },
+      async execute(args) {
+        calls.push({ args });
+        markStarted();
+        await releaseAction;
+        return { status: "ok" };
+      },
+    });
+    const { id } = await createRoutineViaApi(harness.app, {
+      name: "slow edit",
+      trigger: scheduleTrigger,
+      actionName: "slow_message",
+      args: { text: "before" },
+    });
+
+    const firstFire = harness.manualProvider.triggerNow(id);
+    await started;
+    let patch!: Response;
+    try {
+      patch = await harness.app.request(`/routines/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ args: { text: "after" } }),
+      });
+    } finally {
+      release();
+    }
+    await firstFire;
+    expect(patch.status).toBe(200);
+
+    expect(calls[0].args).toMatchObject({ text: "before" });
+    await harness.manualProvider.triggerNow(id);
+    expect(calls[1].args).toMatchObject({ text: "after" });
   });
 
   it("PATCH enabled=true refuses a one-off whose date has passed", async () => {

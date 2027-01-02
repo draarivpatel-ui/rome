@@ -74,6 +74,7 @@ export class ActionWorkerCoordinator {
   private readonly byExecution = new Map<string, ActiveDelegatedAction>();
   private readonly byOwner = new Map<object, Set<ActiveDelegatedAction>>();
   private readonly byRoot = new Map<string, Set<ActiveDelegatedAction>>();
+  private readonly approvalHandoffs = new Set<string>();
 
   constructor(private readonly host: MainActionWorkerHost) {}
 
@@ -99,11 +100,25 @@ export class ActionWorkerCoordinator {
         error: { name: "Error", message: `Delegated action already running: ${executionId}` },
       };
     }
+    const approvedSequence = payload.context.approvedSequence;
+    const handoffKey =
+      approvedSequence === undefined ? null : `${rootExecutionId}:${approvedSequence}`;
+    if (handoffKey && this.approvalHandoffs.has(handoffKey)) {
+      return {
+        type: "error",
+        error: {
+          name: "Error",
+          message: `Approved action handoff already running: ${handoffKey}`,
+        },
+      };
+    }
+    if (handoffKey) this.approvalHandoffs.add(handoffKey);
 
     let execution: MainActionWorkerExecution;
     try {
       execution = this.host.startDelegatedAction(payload, { onRuntimeEvent });
     } catch (err) {
+      if (handoffKey) this.approvalHandoffs.delete(handoffKey);
       return this.toOutcome(err);
     }
     const active: ActiveDelegatedAction = {
@@ -122,6 +137,7 @@ export class ActionWorkerCoordinator {
     } catch (err) {
       return this.toOutcome(err);
     } finally {
+      if (handoffKey) this.approvalHandoffs.delete(handoffKey);
       this.remove(active);
     }
   }

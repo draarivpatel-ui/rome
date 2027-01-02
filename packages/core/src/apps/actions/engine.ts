@@ -126,6 +126,8 @@ const CANCEL_SIGNAL_GRACE_MS = 5_000;
 const DEFAULT_WORKER_WARM_POOL_SIZE = 1;
 const DEFAULT_WORKER_MAX_USES = 100;
 const DEFAULT_QUEUED_ROOT_MAX_WAIT_MS = 10 * 60_000;
+const APPROVED_ENTRY_WAIT_MS = 10_000;
+const APPROVED_ENTRY_POLL_MS = 100;
 /** Worker slots a queued root may never take. They stay free for fail-fast
  * callers — agent tool calls, nested delegations, interactive turns — whose
  * caller often holds a worker of its own and cannot wait for one. */
@@ -907,7 +909,7 @@ export class ActionEngine {
       }
     }
 
-    const newEntries = replayStore.journal.slice(preloadedEntryCount);
+    const newEntries = replayStore.journal.slice(replayStore.preloadedEntryCount ?? 0);
     if (newEntries.length > 0) {
       await this.persistNewEntries(replayStore.journalId, newEntries);
     }
@@ -1105,8 +1107,8 @@ export class ActionEngine {
     }
     const journal = await this.journalRepo.loadJournal(rootExecutionId);
     const entry = journal.find((row) => row.sequence === sequence);
-    // A card can be approved before the run that asked has saved its journal.
-    return !entry || entry.status === "pending_approval";
+    // The delegated replay waits for that row first, so a missing row is not live approval.
+    return entry?.status === "pending_approval";
   }
 
   /** Ask for approval if needed, then run the call. With `entry`, the call
@@ -1142,6 +1144,17 @@ export class ActionEngine {
   }
 
   private async executeIntoEntry(run: NestedRun, entry: JournalEntry): Promise<ActionResult> {
+    let journalEntry = entry;
+    if (run.context?.approvedSequence === entry.sequence && run.action.config.cancellable) {
+      const liveJournal = await this.waitForPendingJournal(run.store.journalId, entry.sequence);
+      if (!liveJournal) {
+        throw new Error(
+          `Timed out waiting for the approved action's journal entry; retry the approval`,
+        );
+      }
+      this.refreshReplayJournal(run.store, liveJournal);
+      journalEntry = liveJournal.find((row) => row.sequence === entry.sequence) ?? journalEntry;
+    }
     const result = await freshCallContext.run(run.store, () =>
       this.executeNestedInvocation(
         run.action,
@@ -1153,10 +1166,33 @@ export class ActionEngine {
         false,
       ),
     );
-    entry.result = result;
-    entry.status = "completed";
-    await this.updateJournalEntry(run.store.journalId, entry.sequence, result, "completed");
+    journalEntry.result = result;
+    journalEntry.status = "completed";
+    await this.updateJournalEntry(run.store.journalId, journalEntry.sequence, result, "completed");
     return result;
+  }
+
+  private refreshReplayJournal(store: ReplayStore, journal: JournalEntry[]): void {
+    store.journal = [...journal];
+    store.preloadedEntryCount = journal.length;
+    store.nextSequence = journal.reduce((max, row) => Math.max(max, row.sequence), -1) + 1;
+    store.mode = store.replayIndex < journal.length ? "replay" : "record";
+  }
+
+  private async waitForPendingJournal(
+    rootExecutionId: string,
+    sequence: number,
+  ): Promise<JournalEntry[] | null> {
+    const deadline = this.clock.now().getTime() + APPROVED_ENTRY_WAIT_MS;
+    for (;;) {
+      const journal = await this.journalRepo.loadJournal(rootExecutionId);
+      const entry = journal.find((row) => row.sequence === sequence);
+      if (entry?.status === "pending_approval") return journal;
+      if (entry || this.clock.now().getTime() >= deadline) return null;
+      await new Promise<void>((resolve) => {
+        this.clock.setTimeout(() => resolve(), APPROVED_ENTRY_POLL_MS);
+      });
+    }
   }
 
   private async executeNestedInvocation(

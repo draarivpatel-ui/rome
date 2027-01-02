@@ -1470,7 +1470,9 @@ describe("approval replay across W1 -> main -> W2", () => {
     await repos.approvals.resolvePending(card.id, "approve", "guardian");
 
     const replaying = replay(card);
-    await rs.waitFor(() => expect(clock.pendingTimerCount()).toBe(1));
+    await rs.waitFor(() => {
+      expect(calls.a > 0 || clock.pendingTimerCount() > 0).toBe(true);
+    });
     expect(calls).toEqual({ helper: 0, a: 0, b: 0 });
     expect(originalSettled).toBe(false);
 
@@ -1506,7 +1508,9 @@ describe("approval replay across W1 -> main -> W2", () => {
     await repos.approvals.resolvePending(card.id, "approve", "guardian");
 
     const replaying = replay(card);
-    await rs.waitFor(() => expect(clock.pendingTimerCount()).toBe(1));
+    await rs.waitFor(() => {
+      expect(calls.a > 0 || clock.pendingTimerCount() > 0).toBe(true);
+    });
     expect(calls).toEqual({ helper: 0, a: 0, b: 0 });
     await clock.advance("10s");
     await expect(replaying).rejects.toThrow("Timed out waiting for the approved action");

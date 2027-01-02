@@ -23,6 +23,7 @@ const CONFIG_ENV_KEYS = [
   "WEB_HOST",
   "INTERNAL_API_PORT",
   "INTERNAL_API_WEBHOOK_API_KEY",
+  "ROME_TRUSTED_PROXIES",
   "OTEL_EXPORTER_OTLP_ENDPOINT",
   "RELAY_DRAIN_URL",
   "RELAY_DRAIN_KEY",
@@ -206,6 +207,35 @@ describe("loadConfig()", () => {
     const config = loadConfig();
 
     expect(config.internalApi.webhookApiKey).toBe("whk_test_123");
+  });
+
+  it("accepts a comma-separated list of trusted proxy CIDR ranges", () => {
+    rs.stubEnv("ROME_TRUSTED_PROXIES", "10.0.0.8/32, 2001:db8::/32");
+
+    const config = loadConfig();
+
+    expect(config.trustedProxies).toEqual(["10.0.0.8/32", "2001:db8::/32"]);
+  });
+
+  it("treats a blank trusted proxy value as unset", () => {
+    rs.stubEnv("ROME_TRUSTED_PROXIES", "");
+
+    expect(loadConfig().trustedProxies).toBeUndefined();
+  });
+
+  it.each([
+    "proxy.internal",
+    "10.0.0.0/33",
+    "10.0.0.0/8,,2001:db8::/32",
+  ])("refuses to start on a bad trusted proxy range: %s", (value) => {
+    rs.stubEnv("ROME_TRUSTED_PROXIES", value);
+    expect(() => loadConfig()).toThrow("Invalid configuration");
+  });
+
+  it("names the bad trusted proxy range it refuses", () => {
+    rs.stubEnv("ROME_TRUSTED_PROXIES", "10.0.0.0/33");
+
+    expect(() => loadConfig()).toThrow('Invalid ROME_TRUSTED_PROXIES entry "10.0.0.0/33"');
   });
 });
 

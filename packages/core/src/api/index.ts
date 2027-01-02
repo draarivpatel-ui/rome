@@ -187,7 +187,7 @@ export function buildApp(
   }
   api.route("/", feedbackRoutes(deps));
   api.route("/", systemUpgradeRoutes(deps));
-  api.route("/", authRoutes(deps));
+  api.route("/", authRoutes(deps, config.trustedProxies));
   api.route("/", onboardRoutes(deps));
   api.route("/", instanceEnrollRoutes(deps));
   api.route("/", instanceAdoptRoutes(deps));

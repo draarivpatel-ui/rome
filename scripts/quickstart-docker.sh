@@ -56,6 +56,8 @@ Optional Rome settings, forwarded into the container when set in your shell:
                                set, host port 2222 maps to the container's sshd
   OTEL_EXPORTER_OTLP_ENDPOINT  OTLP HTTP collector endpoint. Telemetry export
                                is disabled unless this is set.
+  ROME_TRUSTED_PROXIES         CIDR ranges of your reverse proxy; each visitor
+                               then gets a separate login limit
 EOF
 }
 
@@ -178,7 +180,7 @@ docker_run_args=(
   -p "${bind_address}:${host_port}:8080"
 )
 
-for var in ANTHROPIC_API_KEY ROME_PROFILE LOG_LEVEL SSH_USER_PASSWORD OTEL_EXPORTER_OTLP_ENDPOINT; do
+for var in ANTHROPIC_API_KEY ROME_PROFILE LOG_LEVEL SSH_USER_PASSWORD OTEL_EXPORTER_OTLP_ENDPOINT ROME_TRUSTED_PROXIES; do
   if [[ -n "${!var:-}" ]]; then
     docker_run_args+=(-e "${var}=${!var}")
   fi

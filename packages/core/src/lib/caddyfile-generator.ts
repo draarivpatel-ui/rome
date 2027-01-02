@@ -7,6 +7,7 @@
 
 import { RUNTIME_CONFIG_FILENAME } from "./runtime-config.js";
 import { SHARE_ROBOTS } from "./share-robots.js";
+import { parseTrustedProxyRanges } from "./trusted-proxies.js";
 
 const DEFAULT_WEB_ROOT = "/app/packages/web/dist";
 
@@ -47,16 +48,29 @@ export function generateCaddyfile(): string {
   // check refuses every WebSocket upgrade. The page's scheme passes through as
   // `https` when the incoming header says so, and as `http` otherwise, absent
   // included: an empty value would make login cookies Secure on plain http.
-  // X-Forwarded-For keeps Caddy's default, so the login rate limit still keys
-  // on the address that reached Caddy.
+  // When a deployment trusts a front proxy, Caddy keeps that proxy's XFF chain
+  // and the login limit reads the rightmost untrusted entry. A client that
+  // reaches Caddy directly still has its supplied XFF replaced by its peer
+  // address. The image ships Caddy 2.6, which has no client_ip or
+  // trusted_proxies_strict, so the right-to-left selection lives in trusted-proxies.ts.
+  // trusted_proxies also keeps the proxy's X-Forwarded-Host, so it is set back
+  // to the request's Host, as when unset.
   const forwardedProto = `
 map {http.request.header.X-Forwarded-Proto} {forwarded_proto} {
 \t~^https(,|$) https
 \tdefault http
 }
 `.trim();
+  const trustedProxies = parseTrustedProxyRanges(process.env.ROME_TRUSTED_PROXIES);
+  const proxyHeaders = [
+    trustedProxies ? `trusted_proxies ${trustedProxies.join(" ")}` : "",
+    trustedProxies ? "header_up X-Forwarded-Host {http.request.hostport}" : "",
+    "header_up X-Forwarded-Proto {forwarded_proto}",
+  ]
+    .filter(Boolean)
+    .join("\n\t");
   const proxy = `reverse_proxy ${upstream} {
-\theader_up X-Forwarded-Proto {forwarded_proto}
+\t${proxyHeaders}
 }`;
   const forwardAuth = `forward_auth ${upstream} {
 \turi /api/auth/verify

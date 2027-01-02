@@ -31,6 +31,7 @@ export const INHERITED_TOKENS = [
   "--primary-foreground",
   "--primary-hover",
   "--primary-text",
+  "--primary-tint-fg",
   "--ring",
   "--rome-shadow-1",
   "--rome-shadow-10",

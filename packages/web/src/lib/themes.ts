@@ -242,6 +242,7 @@ const ember: ThemeDefinition = {
     "primary-foreground": "var(--neutral-0)",
     "primary-hover": "var(--orange-600)",
     "primary-text": "var(--orange-600)",
+    "primary-tint-fg": "var(--orange-700)",
 
     brand: "var(--orange-400)",
     "brand-fg": "var(--neutral-900)",
@@ -320,6 +321,7 @@ const ember: ThemeDefinition = {
     "primary-foreground": "var(--neutral-0)",
     "primary-hover": "var(--orange-600)",
     "primary-text": "var(--orange-400)",
+    "primary-tint-fg": "var(--orange-300)",
 
     brand: "var(--orange-400)",
     "brand-fg": "var(--neutral-950)",
@@ -416,6 +418,7 @@ const ash: ThemeDefinition = {
     "primary-foreground": "var(--neutral-0)",
     "primary-hover": "var(--orange-600)",
     "primary-text": "var(--orange-600)",
+    "primary-tint-fg": "var(--orange-700)",
 
     brand: "var(--orange-400)",
     "brand-fg": "var(--neutral-900)",
@@ -506,6 +509,7 @@ const slate: ThemeDefinition = {
     "primary-foreground": "var(--neutral-50)",
     "primary-hover": "var(--neutral-800)",
     "primary-text": "var(--neutral-900)",
+    "primary-tint-fg": "var(--neutral-900)",
 
     brand: "var(--neutral-900)",
     "brand-fg": "var(--neutral-50)",
@@ -576,6 +580,7 @@ const slate: ThemeDefinition = {
     "primary-foreground": "var(--neutral-950)",
     "primary-hover": "var(--neutral-250)",
     "primary-text": "var(--neutral-50)",
+    "primary-tint-fg": "var(--neutral-50)",
 
     brand: "var(--neutral-50)",
     "brand-fg": "var(--neutral-950)",
@@ -653,6 +658,7 @@ const pastelLight = (accent: PastelAccent) =>
     "primary-foreground": "var(--neutral-0)",
     "primary-hover": `var(--${accent}-700)`,
     "primary-text": `var(--${accent}-550)`,
+    "primary-tint-fg": `var(--${accent}-600)`,
 
     brand: `var(--${accent}-600)`,
     "brand-fg": "var(--neutral-0)",
@@ -725,6 +731,7 @@ const pastelDark = (accent: PastelAccent) =>
     "primary-foreground": "var(--neutral-950)",
     "primary-hover": `var(--${accent}-100)`,
     "primary-text": `var(--${accent}-200)`,
+    "primary-tint-fg": `var(--${accent}-300)`,
 
     brand: `var(--${accent}-300)`,
     "brand-fg": "var(--neutral-950)",

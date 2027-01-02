@@ -537,6 +537,31 @@ function mixOklab(a: string, share: number, b: string): string {
     .join("")}`;
 }
 
+describe("brand badge", () => {
+  // `Badge` paints `primary-tint-fg` on `primary` at 15% alpha. The gallery and
+  // style guide put one on the canvas and on a card, and apps can put one on
+  // their own canvas or a popover, so those four static backdrops are measured.
+  const SURFACES = ["background", "app-canvas", "surface", "surface-elevated"] as const;
+
+  it("keeps its label at AA on its tint in every theme and mode", () => {
+    const failing = getThemeDefinitions().flatMap((theme) =>
+      MODES.flatMap((mode) =>
+        SURFACES.flatMap((surface) => {
+          const primary = resolveToken(theme, mode, "primary");
+          const ink = resolveToken(theme, mode, "primary-tint-fg");
+          const backdrop = resolveToken(theme, mode, surface);
+          const ratio = contrastRatio(ink, overSrgb(primary, 0.15, backdrop));
+          return ratio < AA_TEXT
+            ? [`${theme.id}/${mode} on ${surface}: ${ratio.toFixed(2)}:1`]
+            : [];
+        }),
+      ),
+    );
+
+    expect(failing).toEqual([]);
+  });
+});
+
 describe("sidebar upgrade row", () => {
   // `.rome-upgrade-row` in globals.css: ink 60% of the way from the text
   // color to `success` (an opaque OKLab mix), on `success` at 15–28% alpha

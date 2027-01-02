@@ -1512,8 +1512,11 @@ describe("approval replay across W1 -> main -> W2", () => {
       expect(calls.a > 0 || clock.pendingTimerCount() > 0).toBe(true);
     });
     expect(calls).toEqual({ helper: 0, a: 0, b: 0 });
+    const rejection = replaying.catch((error: unknown) => error);
     await clock.advance("10s");
-    await expect(replaying).rejects.toThrow("Timed out waiting for the approved action");
+    const timedOut = await rejection;
+    expect(timedOut).toBeInstanceOf(Error);
+    expect((timedOut as Error).message).toContain("Timed out waiting for the approved action");
     expect(await repos.approvals.findById(card.id)).toMatchObject({ executionState: "failed" });
 
     hold.resolve();

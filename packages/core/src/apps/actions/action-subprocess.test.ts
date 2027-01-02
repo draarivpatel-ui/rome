@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import type { ChildProcess, ForkOptions } from "node:child_process";
 import { describe, expect, it, rs } from "@rstest/core";
 import type { ActionEvent, StreamAgentEvent } from "@rome-os/app-runtime";
-import { ActionEngine, type ActionRunContext } from "./engine.js";
+import { ActionEngine } from "./engine.js";
 import { ActionCancelledError, ActionWorkerExitError } from "./action-errors.js";
 import {
   ActionWorkerCoordinator,
@@ -590,24 +590,6 @@ describe("main-owned action subprocess", () => {
     expect(result).toEqual({ status: "ok", data: "done" });
     expect(runtimeEvents).toEqual([first, second]);
     expect(actionEvents).toEqual([{ type: "progress", current: 2, total: 2 }]);
-  });
-
-  it("refuses overlapping handoffs for one approved entry", async () => {
-    const first = deferred<ActionResult>();
-    const startDelegatedAction = rs.fn(() => ({ result: first.promise, cancel() {} }));
-    const coordinator = new ActionWorkerCoordinator({ startDelegatedAction });
-    const run = (executionId: string) => {
-      const call = payload("child");
-      Object.assign(call.context, { executionId, approvedSequence: 0 });
-      return coordinator.run({}, call, () => undefined);
-    };
-    const running = run("first");
-    const duplicate = run("second");
-    expect(startDelegatedAction).toHaveBeenCalledTimes(1);
-    first.resolve({ status: "ok" });
-    expect(await duplicate).toMatchObject({ type: "error" });
-    expect(await running).toMatchObject({ type: "result" });
-    expect(await run("retry")).toMatchObject({ type: "result" });
   });
 
   it("cancels W2 when W1's root execution is cancelled", async () => {
@@ -1218,10 +1200,7 @@ describe("main-owned action subprocess", () => {
 describe("approval replay across W1 -> main -> W2", () => {
   // W1 runs the root; a cancellable child runs as its own root in W2. Both
   // engines share one database, as the real processes do.
-  function workers(
-    actions: () => Action[],
-    runInW2: (run: () => Promise<ActionResult>) => Promise<ActionResult> = (run) => run(),
-  ) {
+  function workers(actions: () => Action[]) {
     const repos = createActionEngineRepos();
     const link = createTransportPair();
     const registry = () => {
@@ -1230,53 +1209,61 @@ describe("approval replay across W1 -> main -> W2", () => {
       return r;
     };
     const w2 = new ActionEngine(registry(), repos, { processRole: "worker" });
-    registerActionSubprocessHost(
-      new IpcRpc(link.a, "main-w1"),
-      new ActionWorkerCoordinator({
-        startDelegatedAction: (payload, observer) => ({
-          result: runInW2(() =>
-            w2.run(payload.actionName, payload.args, payload.context, observer),
-          ),
-          cancel() {},
-        }),
+    const coordinator = new ActionWorkerCoordinator({
+      startDelegatedAction: (payload, observer) => ({
+        result: w2.run(payload.actionName, payload.args, payload.context, observer),
+        cancel() {},
       }),
-      { worker: "w1" },
-    );
+    });
+    registerActionSubprocessHost(new IpcRpc(link.a, "main-w1"), coordinator, {});
+    const client = new DelegatedActionClient(new IpcRpc(link.b, "w1"));
     const w1 = new ActionEngine(registry(), repos, {
       processRole: "worker",
-      actionSubprocessRunner: new DelegatedActionClient(new IpcRpc(link.b, "w1")),
+      actionSubprocessRunner: client,
     });
+    w1.setActionWorkerCoordinator(coordinator);
+    const handler = new ApprovalHandler(
+      repos.approvals,
+      repos.journal,
+      w1,
+      { run: rs.fn() },
+      {
+        runBackendSessionTask: (_, __, task) => task({ emit: async () => {} }),
+        deliverMessagingReply: rs.fn(),
+      },
+    );
     const cardFor = async (actionName: string) =>
       (await repos.approvals.findPending()).find(
         (c) => (c.payload as { actionName: string }).actionName === actionName,
       )!;
-    const approveAndReplay = async (actionName: string, rootArgs = {}) => {
+    const approveAndReplay = async (actionName: string) => {
       const card = await cardFor(actionName);
-      await repos.approvals.resolvePending(card.id, "approve", "guardian");
-      return replay(card, rootArgs);
-    };
-    /** Runs an approved card as ApprovalHandler does, and settles it. */
-    const replay = async (card: { id: string; payload: unknown }, rootArgs = {}) => {
       const { rootExecutionId, journalSequence } = card.payload as {
         rootExecutionId: string;
         journalSequence: number;
       };
-      expect(await repos.approvals.claimExecution(card.id)).toBe(true);
-      const run = w1.run("parent", rootArgs, {
-        initiator: `approval:${card.id}`,
-        replayJournal: await repos.journal.loadJournal(rootExecutionId),
-        replayRootExecutionId: rootExecutionId,
-        approvedSequence: journalSequence,
-      });
-      const result = await run.catch(async (error: Error) => {
-        await repos.approvals.markExecutionFailed(card.id, error.message);
-        throw error;
-      });
-      await repos.approvals.markExecuted(card.id);
+      await repos.approvals.resolvePending(card.id, "approve", "guardian");
+      const result = await w1.run(
+        "parent",
+        {},
+        {
+          initiator: `approval:${card.id}`,
+          replayJournal: await repos.journal.loadJournal(rootExecutionId),
+          replayRootExecutionId: rootExecutionId,
+          approvedSequence: journalSequence,
+        },
+      );
       const journal = await repos.journal.loadJournal(rootExecutionId);
       return { result, journal: journal.map((e) => [e.sequence, e.actionName, e.status]) };
     };
-    return { w1, w2, repos, cardFor, approveAndReplay, replay };
+    const rows = () => repos.journal.loadJournal("root");
+    const approve = async (name: string) => {
+      const { id } = await cardFor(name);
+      await repos.approvals.resolvePending(id, "approve", "guardian");
+      await handler.onApproved(id);
+      return repos.approvals.findById(id);
+    };
+    return { w1, w2, repos, approveAndReplay, cardFor, rows, approve, handler, client };
   }
 
   it("keeps a cancellable child's own journal out of its root's replay", async () => {
@@ -1346,206 +1333,204 @@ describe("approval replay across W1 -> main -> W2", () => {
     expect(await repos.approvals.findPending()).toHaveLength(cardsBefore - 1);
   });
 
-  /** A root that calls a guarded cancellable child_a, which calls a helper,
-   *  then a guarded child_b. */
-  function guardedCancellable(runInW2?: Parameters<typeof workers>[1]) {
-    const calls = { helper: 0, a: 0, b: 0 };
-    const built = workers(
-      () => [
-        buildAction("helper", { execute: async () => (calls.helper++, { status: "ok" }) }),
-        buildAction("gated_helper", { requiresApproval: true }),
-        buildAction("child_a", {
-          requiresApproval: true,
-          cancellable: true,
-          execute: async ({ inner }) => (calls.a++, callAction(inner as string, {})),
-        }),
-        buildAction("child_b", {
-          requiresApproval: true,
-          execute: async () => (calls.b++, { status: "ok" }),
-        }),
-        buildAction("parent", {
-          execute: async ({ inner = "helper" }) => {
-            const results = [
-              await callAction("child_a", { inner }),
-              await callAction("child_b", {}),
-            ];
-            return { status: "ok", data: results.map((r) => r.status) };
-          },
-        }),
-      ],
-      runInW2,
-    );
-    return { calls, ...built };
+  function guarded(inner = "helper") {
+    const calls = { a: 0, b: 0, helper: 0 };
+    const built = workers(() => [
+      buildAction("helper", { execute: async () => (calls.helper++, { status: "ok" }) }),
+      buildAction("gated", { requiresApproval: true }),
+      buildAction("a", {
+        requiresApproval: true,
+        cancellable: true,
+        execute: async () => (calls.a++, callAction(inner, {})),
+      }),
+      buildAction("b", {
+        requiresApproval: true,
+        execute: async () => (calls.b++, { status: "ok" }),
+      }),
+      buildAction("parent", {
+        execute: async () => {
+          await callAction("a", { inner });
+          return callAction("b", {});
+        },
+      }),
+    ]);
+    return { ...built, calls };
   }
 
-  it("runs an approved cancellable call in its worker without asking again", async () => {
-    const { calls, w1, repos, approveAndReplay } = guardedCancellable();
-    await w1.run("parent", {}, { initiator: "test" });
-    expect(calls).toEqual({ helper: 0, a: 0, b: 0 });
-    const asked = (await repos.approvals.findPending()).map((card) => card.id);
-    expect(asked).toHaveLength(2);
-
-    const first = await approveAndReplay("child_a");
-    expect(calls).toEqual({ helper: 1, a: 1, b: 0 });
-    expect(first.journal).toEqual([
-      [0, "child_a", "completed"],
-      [1, "child_b", "pending_approval"],
+  it("runs only the approved call and keeps its sibling's card", async () => {
+    const { w1, repos, approve, calls, cardFor, rows } = guarded();
+    await w1.run("parent", {}, { executionId: "root" });
+    const b = await cardFor("b");
+    expect(calls).toEqual({ a: 0, b: 0, helper: 0 });
+    await approve("a");
+    expect(calls).toEqual({ a: 1, b: 0, helper: 1 });
+    expect(await rows()).toMatchObject([
+      { sequence: 0, actionName: "a", status: "completed" },
+      { sequence: 1, actionName: "b", status: "pending_approval" },
     ]);
-    const left = (await repos.approvals.findPending()).map((card) => card.id);
-    expect(left).toHaveLength(1);
-    expect(asked).toContain(left[0]);
-
-    const second = await approveAndReplay("child_b");
-    expect(second.result).toEqual({ status: "ok", data: ["ok", "ok"] });
-    expect(calls).toEqual({ helper: 1, a: 1, b: 1 });
+    expect(await repos.approvals.findPending()).toEqual([b]);
+    await approve("b");
+    expect(calls).toEqual({ a: 1, b: 1, helper: 1 });
     expect(await repos.approvals.list()).toHaveLength(2);
   });
 
-  it.each([
-    "waits",
-    "catches errors",
-    "throws after asking",
-  ])("records an early approval when the parent %s", async (behavior) => {
+  it.each(["missing", "duplicate"])("fails the card for a %s row", async (problem) => {
+    const { w1, calls, repos, approve, rows } = guarded();
+    await w1.run("parent", {}, { executionId: "root" });
+    if (problem === "missing") await repos.journal.deleteJournal("root");
+    else await repos.journal.saveJournal("root", [{ ...(await rows())[1], sequence: 0 }]);
+    expect(await approve("a")).toMatchObject({ executionState: "failed", executedAt: null });
+    expect(calls).toEqual({ a: 0, b: 0, helper: 0 });
+  });
+
+  it("refuses duplicate handoffs during W2 and while W1 saves the result", async () => {
+    const { w1, w2, calls, repos, approve, client } = guarded();
+    await w1.run("parent", {});
+    const sent = rs.spyOn(client, "run");
+    const duplicate = async (id: string) => {
+      const [call] = sent.mock.calls[0];
+      const context = { ...call.context, executionId: id };
+      return client.run({ ...call, context }).catch((error: Error) => error);
+    };
+    const run = w2.run.bind(w2);
+    const update = repos.journal.updateEntry.bind(repos.journal);
+    let during: unknown;
+    let after: unknown;
+    const started = rs.spyOn(w2, "run").mockImplementationOnce(async (...args) => {
+      during = await duplicate("during");
+      return run(...args);
+    });
+    rs.spyOn(repos.journal, "updateEntry").mockImplementationOnce(async (...args) => {
+      after = await duplicate("after");
+      await update(...args);
+    });
+    expect(await approve("a")).toMatchObject({ executionState: "succeeded" });
+    expect(started.mock.calls.map(([name]) => name)).toEqual(["a", "helper"]);
+    expect(calls.a).toBe(1);
+    expect(during).toBeInstanceOf(Error);
+    expect(after).toBeInstanceOf(Error);
+  });
+
+  it.each(["waits", "throws", "branches"])("saves early approval as parent %s", async (mode) => {
     const asked = deferred<void>();
     const release = deferred<void>();
     let effects = 0;
-    const { w1, repos, cardFor } = workers(() => [
-      buildAction("child", {
+    const { w1, rows, cardFor, approve } = workers(() => [
+      buildAction("b", { requiresApproval: true }),
+      buildAction("c", { requiresApproval: true }),
+      buildAction("a", {
         requiresApproval: true,
         cancellable: true,
         execute: async () => (effects++, { status: "ok" }),
       }),
       buildAction("parent", {
         execute: async () => {
-          const call = callAction("child", {});
-          const result = behavior === "catches errors" ? await call.catch(() => null) : await call;
-          if (result?.status === "pending_approval") {
+          const a = await callAction("a", {});
+          if (a.status === "pending_approval") {
             asked.resolve();
-            if (behavior === "throws after asking") throw new Error("parent failed");
+            if (mode === "throws") throw new Error("parent failed");
             await release.promise;
           }
-          return { status: "ok" };
+          return mode === "branches" ? callAction(a.status === "ok" ? "c" : "b", {}) : a;
         },
       }),
     ]);
-    const original = w1.run("parent", {});
-    if (behavior === "throws after asking") await expect(original).rejects.toThrow("parent failed");
+    const original = w1.run("parent", {}, { executionId: "root" });
+    if (mode === "throws") await expect(original).rejects.toThrow("parent failed");
     else await asked.promise;
-
-    const card = await cardFor("child");
-    const { rootExecutionId } = card.payload as { rootExecutionId: string };
-    await repos.approvals.resolvePending(card.id, "approve", "guardian");
-    const handler = new ApprovalHandler(
-      repos.approvals,
-      repos.journal,
-      w1,
-      { run: rs.fn() },
-      {
-        runBackendSessionTask: (_, __, task) => task({ emit: async () => {} }),
-        deliverMessagingReply: rs.fn(),
-      },
-    );
-    await handler.onApproved(card.id);
+    const card = await approve("a");
     release.resolve();
-    if (behavior !== "throws after asking") await original;
-
+    if (mode === "branches") {
+      await expect(original).rejects.toThrow(/sequence/);
+      expect(await cardFor("b")).toBeUndefined();
+      expect(await cardFor("c")).toBeDefined();
+    } else if (mode === "waits") await original;
+    expect(card?.executionState).toBe("succeeded");
     expect(effects).toBe(1);
-    expect(await repos.journal.loadJournal(rootExecutionId)).toMatchObject([
-      { sequence: 0, actionName: "child", status: "completed", result: { status: "ok" } },
-    ]);
-    expect(await repos.approvals.findById(card.id)).toMatchObject({ executionState: "succeeded" });
+    const [first, ...rest] = await rows();
+    expect(first).toMatchObject({ sequence: 0, status: "completed", result: { status: "ok" } });
+    expect(rest.map((e) => [e.sequence, e.actionName])).toEqual(
+      mode === "branches" ? [[1, "c"]] : [],
+    );
+    if (mode === "branches") {
+      expect((await approve("c"))?.executionState).toBe("succeeded");
+      expect((await rows())[1]).toMatchObject({ actionName: "c", status: "completed" });
+      expect(effects).toBe(1);
+    }
   });
 
-  it("does not offer approval when the pending row cannot be saved", async () => {
-    const { w1, repos } = guardedCancellable();
+  it("offers no card when the pending row cannot be saved", async () => {
+    const { w1, repos } = guarded();
     rs.spyOn(repos.journal, "saveJournal").mockRejectedValueOnce(new Error("save failed"));
     await expect(w1.run("parent", {})).rejects.toThrow("save failed");
     expect(await repos.approvals.list()).toHaveLength(0);
   });
 
-  it("saves the prefix once before parallel approval cards appear", async () => {
-    const { w1, repos } = workers(() => [
+  it.each([true, false])("saves the prefix once for parallel cards (late = %s)", async (late) => {
+    const release = deferred<void>();
+    let children!: Promise<ActionResult[]>;
+    const { w1, repos, rows } = workers(() => [
       buildAction("helper"),
       buildAction("child", { requiresApproval: true }),
       buildAction("parent", {
         execute: async () => {
-          await callAction("helper", {});
-          await Promise.all([callAction("child", {}), callAction("child", {})]);
-          return { status: "ok" };
+          const result = await callAction("helper", {});
+          children = release.promise.then(() =>
+            Promise.all([callAction("child", {}), callAction("child", {})]),
+          );
+          if (!late) {
+            release.resolve();
+            await children;
+          }
+          return result;
         },
       }),
     ]);
     const snapshots: Promise<number[]>[] = [];
-    repos.approvals.onCreated(({ payload }) => {
-      const { rootExecutionId } = payload as { rootExecutionId: string };
-      const rows = repos.journal.loadJournal(rootExecutionId);
-      snapshots.push(rows.then((entries) => entries.map((entry) => entry.sequence)));
-    });
-    await w1.run("parent", {});
+    repos.approvals.onCreated(() =>
+      snapshots.push(rows().then((list) => list.map((e) => e.sequence))),
+    );
+    await w1.run("parent", {}, { executionId: "root" });
+    release.resolve();
+    await children;
     const [first, second] = await Promise.all(snapshots);
     expect(first).toEqual(expect.arrayContaining([0, 1]));
     expect(second).toEqual([0, 1, 2]);
   });
 
-  it.each([
-    "queued",
-    "succeeded",
-    "completed entry",
-    "missing entry",
-    "wrong arguments",
-    "wrong account",
-    "wrong sequence",
-    "wrong root",
-  ])("refuses an invalid approval handoff (%s)", async (reason) => {
-    const { calls, w1, w2, repos, cardFor } = guardedCancellable();
-    await w1.run("parent", {}, { initiator: "test" });
-    const card = await cardFor("child_a");
-    const { rootExecutionId } = card.payload as { rootExecutionId: string };
-    const context: ActionRunContext = {
-      executionId: "handed-over",
-      rootExecutionId,
-      parentExecutionId: rootExecutionId,
-      approvedSequence: 0,
-      freshCall: true,
-    };
+  const invalid = ["queued", "done", "used", "missing", "args", "account", "sequence", "root"];
+  it.each(invalid)("refuses an invalid handoff (%s)", async (reason) => {
+    const { calls, w1, w2, repos, cardFor, rows } = guarded();
+    await w1.run("parent", {}, { executionId: "root" });
+    const card = await cardFor("a");
+    const context = { rootExecutionId: "root", approvedSequence: 0, freshCall: true };
     let id = card.id;
-    if (reason === "wrong account") {
-      const payload = { ...(card.payload as object), journalSequence: 7, account: "another" };
+    if (reason === "account") {
+      const payload = { ...(card.payload as object), journalSequence: 7, account: "other" };
       id = await repos.approvals.create({ ...card, payload });
-      const [row] = await repos.journal.loadJournal(rootExecutionId);
-      await repos.journal.saveJournal(rootExecutionId, [{ ...row, sequence: 7 }]);
+      await repos.journal.saveJournal("root", [{ ...(await rows())[0], sequence: 7 }]);
       context.approvedSequence = 7;
     }
     await repos.approvals.resolvePending(id, "approve", "guardian");
     if (reason !== "queued") await repos.approvals.claimExecution(id);
-    if (reason === "succeeded") await repos.approvals.markExecuted(id);
-    if (reason === "completed entry") {
-      await repos.journal.updateEntry(rootExecutionId, 0, { status: "ok" }, "completed");
-    }
-    if (reason === "missing entry") await repos.journal.deleteJournal(rootExecutionId);
-    if (reason === "wrong sequence") context.approvedSequence = 1;
-    if (reason === "wrong root") context.rootExecutionId = "another-run";
-    const args = { inner: reason === "wrong arguments" ? "gated_helper" : "helper" };
+    if (reason === "done") await repos.approvals.markExecuted(id);
+    if (reason === "used") await repos.journal.updateEntry("root", 0, {}, "completed");
+    if (reason === "missing") await repos.journal.deleteJournal("root");
+    if (reason === "sequence") context.approvedSequence = 1;
+    if (reason === "root") context.rootExecutionId = "other";
+    const args = { inner: reason === "args" ? "gated" : "helper" };
     const cards = await repos.approvals.list();
-
-    expect(await w2.run("child_a", args, context)).toEqual({
-      status: "error",
-      error: 'Action "child_a" was not approved',
-    });
-    expect(calls).toEqual({ helper: 0, a: 0, b: 0 });
+    await expect(w2.run("a", args, context)).rejects.toThrow('Action "a" was not approved');
+    expect(calls.a).toBe(0);
     expect(await repos.approvals.list()).toEqual(cards);
   });
 
-  it("still refuses a gated call made inside an approved cancellable call", async () => {
-    const { calls, w1, repos, cardFor, approveAndReplay } = guardedCancellable();
-    const rootArgs = { inner: "gated_helper" };
-    await w1.run("parent", rootArgs, { initiator: "test" });
-    const { rootExecutionId } = (await cardFor("child_a")).payload as { rootExecutionId: string };
-
-    await approveAndReplay("child_a", rootArgs);
-    expect(calls).toEqual({ helper: 0, a: 1, b: 0 });
-    const [row] = await repos.journal.loadJournal(rootExecutionId);
-    expect(row.result).toMatchObject({
+  it("refuses a gated call inside the approved call", async () => {
+    const { w1, calls, rows, approve, repos } = guarded("gated");
+    await w1.run("parent", {}, { executionId: "root" });
+    await approve("a");
+    expect(calls).toEqual({ a: 1, b: 0, helper: 0 });
+    expect((await rows())[0].result).toMatchObject({
       status: "error",
       error: expect.stringContaining("already running under an approval"),
     });
@@ -1553,28 +1538,23 @@ describe("approval replay across W1 -> main -> W2", () => {
   });
 
   it.each([
-    ["dies", new ActionWorkerExitError("worker crashed")],
-    ["is cancelled", new ActionCancelledError("Cancelled by user")],
-  ])("keeps the approval for a retry when the worker %s", async (_, failure) => {
-    let failures = 1;
-    const { calls, w1, repos, cardFor, approveAndReplay, replay } = guardedCancellable(
-      async (run) => {
-        const result = await run();
-        if (failures-- > 0) throw failure;
-        return result;
-      },
-    );
-    await w1.run("parent", {}, { initiator: "test" });
-    const card = await cardFor("child_a");
-
-    await expect(approveAndReplay("child_a")).rejects.toThrow(failure.message);
-    expect(calls).toEqual({ helper: 1, a: 1, b: 0 });
-    expect(await repos.approvals.findById(card.id)).toMatchObject({ executionState: "failed" });
-
+    new ActionWorkerExitError("worker died"),
+    new ActionCancelledError("cancelled"),
+  ])("allows retry after %s", async (failure) => {
+    const { calls, w1, w2, repos, approve, handler, rows } = guarded();
+    const run = w2.run.bind(w2);
+    rs.spyOn(w2, "run").mockImplementationOnce(async (...args) => {
+      await run(...args);
+      throw failure;
+    });
+    await w1.run("parent", {}, { executionId: "root" });
+    const card = (await approve("a"))!;
+    expect(card.executionState).toBe("failed");
+    expect(calls.a).toBe(1);
     await repos.approvals.retryFailedExecution(card.id);
-    const { journal } = await replay(card);
-    expect(calls).toEqual({ helper: 2, a: 2, b: 0 });
-    expect(journal[0]).toEqual([0, "child_a", "completed"]);
+    await handler.onApproved(card.id);
+    expect(calls).toEqual({ a: 2, b: 0, helper: 2 });
+    expect((await rows())[0].status).toBe("completed");
     expect(await repos.approvals.list()).toHaveLength(2);
   });
 });

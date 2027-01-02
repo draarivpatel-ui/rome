@@ -258,6 +258,17 @@ export class ApprovalHandler {
         // resolved since then serves its recorded outcome instead of running
         // again. The snapshot covers a journal not yet persisted.
         const live = await this.journalRepo.loadJournal(payload.rootExecutionId);
+        const owns = (row: JournalEntry) => row.sequence === approvedSequence;
+        const [row, duplicate] = live.filter(owns);
+        const [asked, ambiguous] = payload.replayJournal.filter(owns);
+        if (
+          duplicate ||
+          ambiguous ||
+          (asked && asked.actionName !== payload.actionName) ||
+          (row && (row.actionName !== payload.actionName || row.argsHash !== asked?.argsHash))
+        ) {
+          throw new Error("Conflicting approval journal sequence");
+        }
         const runContext: ActionRunContext = {
           initiator: `approval:${approvalId}`,
           ...(requester ? { actor: requester } : {}),

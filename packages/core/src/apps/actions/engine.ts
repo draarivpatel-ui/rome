@@ -224,9 +224,7 @@ export interface ActionRunContext {
   /** Original root execution ID to reuse during replay */
   replayRootExecutionId?: string;
   /** On an approval replay, the journal sequence of the pending entry the
-   *  approved card owns. Only that entry executes under the replay. A worker
-   *  that runs the entry's call as its own root gets it too, without a
-   *  journal, and checks it against the card (see `runsUnderApproval`). */
+   *  approved card owns. Only that entry executes under the replay. */
   approvedSequence?: number;
   /** Set by the engine on a call that executes for real during an approval
    *  replay, so a worker that runs it also keeps its nested calls out of the
@@ -813,18 +811,16 @@ export class ActionEngine {
     // Root action itself is sensitive: short-circuit before executing it
     // unless we're replaying after the guardian has already approved it.
     let approval: CallApproval = { asks: false };
-    if (replayStore.mode === "record" && !approvedRootResume) {
-      const claimed = action.config.requiresApproval ? context?.approvedSequence : undefined;
-      if (claimed !== undefined) {
-        if (!(await this.runsUnderApproval(action, args, rootExecutionId, claimed))) {
-          return { status: "error", error: notApproved(action.config.name) };
-        }
-      } else {
-        try {
-          approval = await this.approvalOf(action, args, replayStore, context);
-        } catch (err) {
-          return { status: "error", error: approvalFailure(action.config.name, err) };
-        }
+    const sequence = context?.approvedSequence;
+    if (!isReplay && action.config.requiresApproval && sequence !== undefined) {
+      if (!(await this.runsUnderApproval(action, args, rootExecutionId, sequence))) {
+        throw new Error(`Action "${action.config.name}" was not approved`);
+      }
+    } else if (replayStore.mode === "record" && !approvedRootResume) {
+      try {
+        approval = await this.approvalOf(action, args, replayStore, context);
+      } catch (err) {
+        return { status: "error", error: approvalFailure(action.config.name, err) };
       }
     }
     if (approval.asks) {
@@ -890,9 +886,12 @@ export class ActionEngine {
       );
     // A worker running a call that executes during a replay keeps its nested
     // calls out of the journal, as the in-process path does.
-    const result = await this.withTrace(action.config.name, spanAttrs, () =>
-      context?.freshCall ? freshCallContext.run(replayStore, runBody) : runBody(),
-    );
+    const result = await this.withTrace(action.config.name, spanAttrs, () => {
+      if (isReplay && sequence !== undefined && this.actionWorkerCoordinator) {
+        return this.actionWorkerCoordinator.replay(rootExecutionId, sequence, runBody);
+      }
+      return context?.freshCall ? freshCallContext.run(replayStore, runBody) : runBody();
+    });
 
     if (approvedRootResume) {
       const entry = replayStore.journal[0];
@@ -903,11 +902,8 @@ export class ActionEngine {
       }
     }
 
-    if (replayStore.journalWrite) await replayStore.journalWrite;
-    const saved = replayStore.persistedEntryCount ?? preloadedEntryCount;
-    const newEntries = replayStore.journal.slice(saved);
-    if (newEntries.length > 0) {
-      await this.persistNewEntries(replayStore.journalId, newEntries);
+    if (replayStore.journal.length > preloadedEntryCount) {
+      await this.persistNewEntries(replayStore);
     }
 
     // A nested call in this turn requested approval: surface it on the root
@@ -1070,7 +1066,7 @@ export class ActionEngine {
       entry.actionName,
       true,
     );
-    if (!card) return { status: "error", error: notApproved(entry.actionName) };
+    if (!card) return { status: "error", error: `Action "${entry.actionName}" was not approved` };
     const approval: PendingApproval = {
       approvalId: card.id,
       actionName: entry.actionName,
@@ -1080,30 +1076,23 @@ export class ActionEngine {
     return { status: "pending_approval", approval };
   }
 
-  /** Whether the guardian approved this very call, which another worker's
-   *  replay of `rootExecutionId` handed over as journal entry `sequence`. Any
-   *  caller can name a sequence, so only the entry's card counts: approved,
-   *  being executed now, for the same arguments and account, and its entry
-   *  still waiting for a result. */
+  /** A caller can name any sequence. Check the live card and row in the worker. */
   private async runsUnderApproval(
     action: AccountAction,
     args: Record<string, unknown>,
     rootExecutionId: string,
     sequence: number,
   ): Promise<boolean> {
-    const card = await this.approvalsRepo.findCardForEntry(
-      rootExecutionId,
-      sequence,
-      action.config.name,
-    );
+    const name = action.config.name;
+    const card = await this.approvalsRepo.findCardForEntry(rootExecutionId, sequence, name);
     if (card?.status !== "approved" || card.executionState !== "running") return false;
     const approved = card.payload as { args: Record<string, unknown>; account?: string };
     if (hashArgs(approved.args) !== hashArgs(args) || approved.account !== action.account) {
       return false;
     }
     const journal = await this.journalRepo.loadJournal(rootExecutionId);
-    const entry = journal.find((row) => row.sequence === sequence);
-    return entry?.status === "pending_approval";
+    const [entry, duplicate] = journal.filter((row) => row.sequence === sequence);
+    return !duplicate && entry?.status === "pending_approval" && entry.actionName === name;
   }
 
   /** Ask for approval if needed, then run the call. With `entry`, the call
@@ -2297,14 +2286,28 @@ export class ActionEngine {
     }
   }
 
-  private async persistNewEntries(rootExecutionId: string, entries: JournalEntry[]): Promise<void> {
-    if (entries.length === 0) return;
+  /** Queue the exact prefix that must be visible before a card or root result. */
+  private savePrefix(store: ReplayStore, guard: boolean) {
+    const end = store.journal.length;
+    const previous = store.journalWrite ?? Promise.resolve();
+    const write = previous.then(async () => {
+      const start = store.persistedEntryCount ?? store.preloadedEntryCount ?? 0;
+      if (start >= end) return;
+      await this.journalRepo.saveJournal(store.journalId, store.journal.slice(start, end), guard);
+      store.persistedEntryCount = end;
+    });
+    store.journalWrite = write.catch(() => {});
+    return write;
+  }
+
+  private async persistNewEntries(store: ReplayStore) {
+    const { journalId: rootExecutionId, journalWrite, preloadedEntryCount } = store;
     try {
-      await this.journalRepo.saveJournal(rootExecutionId, entries);
+      await this.savePrefix(store, !!journalWrite || preloadedEntryCount !== undefined);
     } catch (err) {
       log.error("failed to persist journal entries", {
         rootExecutionId,
-        entryCount: entries.length,
+        entryCount: store.journal.length - (store.persistedEntryCount ?? preloadedEntryCount ?? 0),
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -2369,18 +2372,7 @@ export class ActionEngine {
         result: null,
         status: "pending_approval",
       });
-      // A replay can finish as soon as the card appears. Save its row first,
-      // in order with parallel calls so they never insert the same prefix.
-      const end = store.journal.length;
-      const previous = store.journalWrite ?? Promise.resolve();
-      const write = previous.then(async () => {
-        const start = store.persistedEntryCount ?? store.preloadedEntryCount ?? 0;
-        await this.journalRepo.saveJournal(store.journalId, store.journal.slice(start, end));
-        store.persistedEntryCount = end;
-      });
-      // Only the call that asked owns the error. Later writes can retry the prefix.
-      store.journalWrite = write.catch(() => {});
-      await write;
+      await this.savePrefix(store, true);
     }
 
     const description = `Action "${actionName}" requires guardian approval`;
@@ -2518,11 +2510,6 @@ interface NestedRun {
   context?: ActionRunContext;
   observer?: ActionRunObserver;
   actionEventObserver?: ActionInvocationObserver;
-}
-
-/** The error of a call no live approval covers. */
-function notApproved(actionName: string): string {
-  return `Action "${actionName}" was not approved`;
 }
 
 /** The error of a call whose approval could not be decided. */

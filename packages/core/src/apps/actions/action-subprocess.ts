@@ -58,12 +58,12 @@ export interface MainActionWorkerHost {
 }
 
 interface ActiveDelegatedAction {
+  approvedSequence?: number;
   executionId: string;
   rootExecutionId: string;
   owner: object;
   execution: MainActionWorkerExecution;
   cancelRequested: boolean;
-  approvedSequence?: number;
 }
 
 function eventStreamName(executionId: string): string {
@@ -75,8 +75,20 @@ export class ActionWorkerCoordinator {
   private readonly byExecution = new Map<string, ActiveDelegatedAction>();
   private readonly byOwner = new Map<object, Set<ActiveDelegatedAction>>();
   private readonly byRoot = new Map<string, Set<ActiveDelegatedAction>>();
+  private readonly handoffs = new Map<string, number | null>();
 
   constructor(private readonly host: MainActionWorkerHost) {}
+
+  /** The root replay, not the shorter child process, owns one handoff. */
+  async replay(root: string, sequence: number, run: () => Promise<ActionResult>) {
+    if (this.handoffs.has(root)) throw new Error("Approval replay already running");
+    this.handoffs.set(root, sequence);
+    try {
+      return await run();
+    } finally {
+      this.handoffs.delete(root);
+    }
+  }
 
   async run(
     owner: object,
@@ -101,18 +113,17 @@ export class ActionWorkerCoordinator {
       };
     }
 
-    // Main checks and indexes the handoff before it yields. A retry can
-    // have a new execution id while the old worker is still stopping.
     const { approvedSequence } = payload.context;
     if (approvedSequence !== undefined) {
-      for (const active of this.byRoot.get(rootExecutionId) ?? []) {
-        if (active.approvedSequence === approvedSequence) {
-          return {
-            type: "error",
-            error: { name: "Error", message: "Approved action handoff already running" },
-          };
-        }
+      const active = this.byRoot.get(rootExecutionId) ?? [];
+      if (
+        typeof approvedSequence !== "number" ||
+        this.handoffs.get(rootExecutionId) !== approvedSequence ||
+        [...active].some((run) => run.approvedSequence === approvedSequence)
+      ) {
+        return this.toOutcome(new Error("No available approval handoff"));
       }
+      this.handoffs.set(rootExecutionId, null);
     }
 
     let execution: MainActionWorkerExecution;
@@ -122,12 +133,12 @@ export class ActionWorkerCoordinator {
       return this.toOutcome(err);
     }
     const active: ActiveDelegatedAction = {
+      approvedSequence,
       executionId,
       rootExecutionId,
       owner,
       execution,
       cancelRequested: false,
-      approvedSequence,
     };
     this.byExecution.set(executionId, active);
     this.addIndex(this.byOwner, owner, active);

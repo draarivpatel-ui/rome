@@ -1,4 +1,4 @@
-import { and, eq, lt, notInArray } from "drizzle-orm";
+import { and, eq, lt, notInArray, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { executionJournal } from "../../db/schema.js";
 import type { DrizzleDb } from "../../db/index.js";
@@ -7,14 +7,25 @@ import type { JournalEntry } from "../actions/replay.js";
 export class ExecutionJournalRepository {
   constructor(private db: DrizzleDb) {}
 
-  async saveJournal(rootExecutionId: string, entries: JournalEntry[]): Promise<void> {
+  async saveJournal(
+    rootExecutionId: string,
+    entries: JournalEntry[],
+    guard = false,
+  ): Promise<void> {
     if (entries.length === 0) return;
     const now = new Date();
     await this.db.insert(executionJournal).values(
       entries.map((entry) => ({
         id: uuid(),
         rootExecutionId,
-        sequence: entry.sequence,
+        // A replay and its parent can append at once. A taken slot yields NULL,
+        // so the sequence's NOT NULL constraint rejects the whole insert.
+        sequence: guard
+          ? sql`(select ${entry.sequence} where not exists (
+              select 1 from ${executionJournal}
+              where ${executionJournal.rootExecutionId} = ${rootExecutionId}
+              and ${executionJournal.sequence} = ${entry.sequence}))`
+          : entry.sequence,
         actionName: entry.actionName,
         argsHash: entry.argsHash,
         args: entry.args,

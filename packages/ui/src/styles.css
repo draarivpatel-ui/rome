@@ -639,10 +639,15 @@
   --color-primary-foreground: var(--primary-foreground);
   /* Hover state for a `primary` fill. */
   --color-primary-hover: var(--primary-hover);
-  /* `primary` as text or an icon on a canvas, card or tint: links, the
+  /* `primary` as text or an icon on a canvas or card: links, the
      highlighted label. Not for text on a `primary` fill (that is
      `primary-foreground`). Falls back to `primary` for a host that predates it. */
   --color-primary-text: var(--primary-text, var(--primary));
+  /* Readable text on a `primary` alpha tint. The tint pulls its backdrop
+     toward the fill color, so it needs its own step rather than `primary-text`.
+     Falls back through `brand` for a host that predates it. In pastel light
+     that keeps the tint text above AA where `primary-text` would not. */
+  --color-primary-tint-fg: var(--primary-tint-fg, var(--brand, var(--primary)));
   /* Legacy alias of `primary` (every built-in theme points both at the same
      color). Don't use in new code — write `primary`. */
   --color-brand: var(--brand);

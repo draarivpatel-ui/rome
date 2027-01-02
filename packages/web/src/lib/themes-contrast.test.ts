@@ -155,9 +155,9 @@ const PAIRINGS: Pairing[] = [
 
   // `brand` carrying text rather than a fill. `text-brand` paints the project
   // dashboard's retry action and search matches, the file pane's folder icons,
-  // the `brand` Badge and the selected recurring-schedule label, on the canvas
-  // or a card. The last two sit over a 15% tint of `brand` itself; that is an
-  // alpha fill, which the roster leaves out for the reason given further down.
+  // and the selected recurring-schedule label, on the canvas or a card. The
+  // search match and schedule label sit over a tint of `brand` itself; that is
+  // an alpha fill, which the roster leaves out for the reason given further down.
   { fg: "brand", bg: "background", min: AA_TEXT, why: "file-pane icons, dashboard retry action" },
   { fg: "brand", bg: "surface", min: AA_TEXT, why: "search match, schedule label on a card" },
 
@@ -536,6 +536,31 @@ function mixOklab(a: string, share: number, b: string): string {
     )
     .join("")}`;
 }
+
+describe("brand badge", () => {
+  // `Badge` paints `primary-tint-fg` on `primary` at 15% alpha. The gallery and
+  // style guide put one on the canvas and on a card, and apps can put one on
+  // their own canvas or a popover, so those four static backdrops are measured.
+  const SURFACES = ["background", "app-canvas", "surface", "surface-elevated"] as const;
+
+  it("keeps its label at AA on its tint in every theme and mode", () => {
+    const failing = getThemeDefinitions().flatMap((theme) =>
+      MODES.flatMap((mode) =>
+        SURFACES.flatMap((surface) => {
+          const primary = resolveToken(theme, mode, "primary");
+          const ink = resolveToken(theme, mode, "primary-tint-fg");
+          const backdrop = resolveToken(theme, mode, surface);
+          const ratio = contrastRatio(ink, overSrgb(primary, 0.15, backdrop));
+          return ratio < AA_TEXT
+            ? [`${theme.id}/${mode} on ${surface}: ${ratio.toFixed(2)}:1`]
+            : [];
+        }),
+      ),
+    );
+
+    expect(failing).toEqual([]);
+  });
+});
 
 describe("sidebar upgrade row", () => {
   // `.rome-upgrade-row` in globals.css: ink 60% of the way from the text

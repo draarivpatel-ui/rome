@@ -135,6 +135,15 @@ describe("Badge", () => {
     expect(cls).toContain("[&_svg]:shrink-0");
   });
 
+  it("paints the brand variant with the tint foreground", () => {
+    render(<Badge variant="brand">Rome Cloud</Badge>);
+    const cls = [...screen.getByText("Rome Cloud").classList];
+
+    expect(cls).toContain("bg-primary/15");
+    expect(cls).toContain("text-primary-tint-fg");
+    expect(cls).not.toContain("text-brand");
+  });
+
   it("gives every variant the same box — a variant changes paint, never geometry", () => {
     for (const shape of ["pill", "square"] as const) {
       const boxes = VARIANTS.map((variant) => {

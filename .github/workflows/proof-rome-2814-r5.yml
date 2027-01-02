@@ -1,0 +1,24 @@
+name: rome-2814-r5
+on:
+  push:
+    branches: [proof/rome-2814-r5-ci]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: git rev-parse HEAD
+      - run: pnpm install --frozen-lockfile
+      - run: git diff --name-only d8754977443874ff58faae86f7e82f8b3b82ad4a HEAD
+      - run: timeout -k 10s 200s pnpm --filter @rome/core test:unit src/apps/actions/action-subprocess.test.ts

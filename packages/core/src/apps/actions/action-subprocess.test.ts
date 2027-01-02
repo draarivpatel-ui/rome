@@ -1222,11 +1222,16 @@ describe("approval replay across W1 -> main -> W2", () => {
       actionSubprocessRunner: client,
     });
     w1.setActionWorkerCoordinator(coordinator);
+    const prompts: unknown[] = [];
     const handler = new ApprovalHandler(
       repos.approvals,
       repos.journal,
       w1,
-      { run: rs.fn() },
+      {
+        async *run({ prompt }) {
+          prompts.push(prompt);
+        },
+      },
       {
         runBackendSessionTask: (_, __, task) => task({ emit: async () => {} }),
         deliverMessagingReply: rs.fn(),
@@ -1263,7 +1268,7 @@ describe("approval replay across W1 -> main -> W2", () => {
       await handler.onApproved(id);
       return repos.approvals.findById(id);
     };
-    return { w1, w2, repos, approveAndReplay, cardFor, rows, approve, handler, client };
+    return { w1, w2, repos, approveAndReplay, cardFor, rows, approve, handler, client, prompts };
   }
 
   it("keeps a cancellable child's own journal out of its root's replay", async () => {
@@ -1411,17 +1416,25 @@ describe("approval replay across W1 -> main -> W2", () => {
     expect(after).toBeInstanceOf(Error);
   });
 
-  it.each(["waits", "throws", "branches"])("saves early approval as parent %s", async (mode) => {
+  const orders = ["throws", "replay first", "parent first same", "parent first different"];
+  it.each(orders)("saves early approval (%s)", async (mode) => {
     const asked = deferred<void>();
     const release = deferred<void>();
     let effects = 0;
-    const { w1, rows, cardFor, approve } = workers(() => [
+    const { w1, rows, repos, approve, prompts } = workers(() => [
       buildAction("b", { requiresApproval: true }),
       buildAction("c", { requiresApproval: true }),
       buildAction("a", {
         requiresApproval: true,
         cancellable: true,
-        execute: async () => (effects++, { status: "ok" }),
+        execute: async () => {
+          effects++;
+          if (mode.startsWith("parent")) {
+            release.resolve();
+            await original;
+          }
+          return { status: "ok" };
+        },
       }),
       buildAction("parent", {
         execute: async () => {
@@ -1430,29 +1443,30 @@ describe("approval replay across W1 -> main -> W2", () => {
             asked.resolve();
             if (mode === "throws") throw new Error("parent failed");
             await release.promise;
+            return callAction("b", {});
           }
-          return mode === "branches" ? callAction(a.status === "ok" ? "c" : "b", {}) : a;
+          if (mode === "throws") return a;
+          return callAction(mode === "parent first same" ? "b" : "c", {});
         },
       }),
     ]);
-    const original = w1.run("parent", {}, { executionId: "root" });
+    const original = w1.run("parent", {}, { executionId: "root", sessionId: "chat" });
     if (mode === "throws") await expect(original).rejects.toThrow("parent failed");
     else await asked.promise;
     const card = await approve("a");
     release.resolve();
-    if (mode === "branches") {
-      await expect(original).rejects.toThrow(/sequence/);
-      expect(await cardFor("b")).toBeUndefined();
-      expect(await cardFor("c")).toBeDefined();
-    } else if (mode === "waits") await original;
-    expect(card?.executionState).toBe("succeeded");
+    if (mode === "replay first") await expect(original).rejects.toThrow(/sequence/);
     expect(effects).toBe(1);
     const [first, ...rest] = await rows();
     expect(first).toMatchObject({ sequence: 0, status: "completed", result: { status: "ok" } });
-    expect(rest.map((e) => [e.sequence, e.actionName])).toEqual(
-      mode === "branches" ? [[1, "c"]] : [],
-    );
-    if (mode === "branches") {
+    expect(card?.executionState).toBe("succeeded");
+    if (mode === "throws") return;
+    const next = mode === "replay first" ? "c" : "b";
+    expect(rest).toMatchObject([{ sequence: 1, actionName: next, status: "pending_approval" }]);
+    expect(await repos.approvals.findPending()).toMatchObject([{ payload: { actionName: next } }]);
+    if (mode === "parent first different") expect(prompts[0]).toMatch(/approved.*ran.*conflict/i);
+    else expect(prompts[0]).toContain(`"${next}"`);
+    if (mode === "replay first") {
       expect((await approve("c"))?.executionState).toBe("succeeded");
       expect((await rows())[1]).toMatchObject({ actionName: "c", status: "completed" });
       expect(effects).toBe(1);

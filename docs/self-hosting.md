@@ -186,6 +186,18 @@ To expose Rome after that:
 
 The container serves plain HTTP. Put a TLS reverse proxy in front of it before you expose it beyond a network you trust.
 
+Behind a reverse proxy, every visitor shares one login limit, because Rome sees only the proxy's address. To count each visitor, set `ROME_TRUSTED_PROXIES` to the address the proxy connects from, as a CIDR range such as `172.18.0.2/32`. Separate several ranges with commas.
+
+The proxy must add the visitor's address to `X-Forwarded-For`. If it passes the header through unchanged, a visitor can choose the address Rome counts. In nginx, add this to the `location` block:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+List only your proxies. Anything else that connects from a listed address is trusted too. Recreate the container after changing the setting.
+
+When `ROME_TRUSTED_PROXIES` is unset, Rome replaces any `X-Forwarded-For` a client sends with the address that connected to it.
+
 ## Updating
 
 Data lives in named volumes, so updates keep it. Do not delete the `signer-key` volume. A new signer key makes Rome Cloud ask you to sign in again.

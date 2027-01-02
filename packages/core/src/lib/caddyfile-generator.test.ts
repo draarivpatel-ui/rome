@@ -4,15 +4,20 @@ import { generateCaddyfile, resolveWebRoot } from "./caddyfile-generator.js";
 const RUNTIME_CONFIG_HANDLE = "handle /runtime-config.js {";
 
 let savedWebRoot: string | undefined;
+let savedTrustedProxies: string | undefined;
 
 beforeEach(() => {
   savedWebRoot = process.env.INTERNAL_API_WEB_ROOT;
+  savedTrustedProxies = process.env.ROME_TRUSTED_PROXIES;
   delete process.env.INTERNAL_API_WEB_ROOT;
+  delete process.env.ROME_TRUSTED_PROXIES;
 });
 
 afterEach(() => {
   if (savedWebRoot === undefined) delete process.env.INTERNAL_API_WEB_ROOT;
   else process.env.INTERNAL_API_WEB_ROOT = savedWebRoot;
+  if (savedTrustedProxies === undefined) delete process.env.ROME_TRUSTED_PROXIES;
+  else process.env.ROME_TRUSTED_PROXIES = savedTrustedProxies;
 });
 
 // The C1 delivery contract: Caddy serves the SPA shell from disk, so
@@ -139,5 +144,35 @@ describe("generateCaddyfile behind a proxy that ends TLS", () => {
       )?.[0] ?? "";
     expect(map).toContain("~^https(,|$) https");
     expect(map).toContain("default http");
+  });
+});
+
+describe("generateCaddyfile trusted proxies", () => {
+  it("keeps the shipped default free of trusted proxy handling", () => {
+    const caddyfile = generateCaddyfile();
+    expect(caddyfile).not.toContain("trusted_proxies");
+    expect(caddyfile).not.toContain("X-Forwarded-Host");
+  });
+
+  it("trusts only the configured ranges on every Hono proxy", () => {
+    process.env.ROME_TRUSTED_PROXIES = "10.0.0.8/32, 2001:db8::/32";
+
+    const caddyfile = generateCaddyfile();
+    const proxies = caddyfile.match(/reverse_proxy 127\.0\.0\.1:4141 \{\n[^}]*\}/g) ?? [];
+
+    expect(proxies).toHaveLength(3);
+    for (const proxy of proxies) {
+      expect(proxy).toContain("trusted_proxies 10.0.0.8/32 2001:db8::/32");
+      expect(proxy).toContain("header_up X-Forwarded-Host {http.request.hostport}");
+    }
+  });
+
+  it.each([
+    "proxy.internal",
+    "10.0.0.0/33",
+    "10.0.0.0/8,,2001:db8::/32",
+  ])("refuses to write a Caddyfile for a bad range: %s", (value) => {
+    process.env.ROME_TRUSTED_PROXIES = value;
+    expect(() => generateCaddyfile()).toThrow("ROME_TRUSTED_PROXIES");
   });
 });

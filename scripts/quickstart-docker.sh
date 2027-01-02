@@ -178,7 +178,7 @@ docker_run_args=(
   -p "${bind_address}:${host_port}:8080"
 )
 
-for var in ANTHROPIC_API_KEY ROME_PROFILE LOG_LEVEL SSH_USER_PASSWORD OTEL_EXPORTER_OTLP_ENDPOINT; do
+for var in ANTHROPIC_API_KEY ROME_PROFILE LOG_LEVEL SSH_USER_PASSWORD OTEL_EXPORTER_OTLP_ENDPOINT ROME_TRUSTED_PROXIES; do
   if [[ -n "${!var:-}" ]]; then
     docker_run_args+=(-e "${var}=${!var}")
   fi

@@ -162,6 +162,11 @@ describe("quickstart-docker.sh container env", () => {
     expect(runs[0].join(" ")).not.toContain("ROME_SIGNER_SOCKET");
   });
 
+  it("forwards a trusted proxy range from the shell", async () => {
+    const args = await runQuickstart({ ROME_TRUSTED_PROXIES: "172.18.0.2/32" });
+    expect(args).toContain("ROME_TRUSTED_PROXIES=172.18.0.2/32");
+  });
+
   it("derives the callback origin from --port", async () => {
     const args = await runQuickstart({}, ["--port", "9999"]);
     expect(args).toContain("ROME_LOOPBACK_CALLBACK_ORIGIN=http://localhost:9999");

@@ -186,6 +186,10 @@ To expose Rome after that:
 
 The container serves plain HTTP. Put a TLS reverse proxy in front of it before you expose it beyond a network you trust.
 
+When the proxy preserves `X-Forwarded-For`, set `ROME_TRUSTED_PROXIES` to a comma-separated list of CIDR ranges. The list must cover only the proxy's addresses, such as `172.18.0.2/32`. Rome checks the list at startup and writes it to the generated Caddyfile. Recreate the container after changing it.
+
+When `ROME_TRUSTED_PROXIES` is unset, Rome ignores client-supplied forwarding headers.
+
 ## Updating
 
 Data lives in named volumes, so updates keep it. Do not delete the `signer-key` volume. A new signer key makes Rome Cloud ask you to sign in again.

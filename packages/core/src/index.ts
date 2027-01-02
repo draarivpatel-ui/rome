@@ -3826,7 +3826,10 @@ async function main() {
     for (const feature of apiDeps.features) {
       for (const action of feature.actions) actionRegistry.register(action);
     }
-    internalApi = await startApi(config.internalApi, apiDeps);
+    internalApi = await startApi(
+      { ...config.internalApi, trustedProxies: config.trustedProxies },
+      apiDeps,
+    );
   } catch (err) {
     log.warn("Failed to start internal API", {
       error: err instanceof Error ? err.message : String(err),

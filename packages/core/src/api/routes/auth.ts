@@ -33,6 +33,7 @@ import {
   isPublicPath,
 } from "../ways-in.js";
 import type { ApiDeps } from "../deps.js";
+import { loginClientAddress, TrustedProxies } from "../../lib/trusted-proxies.js";
 
 // Any absolute origin works: only the path is read back.
 const ROUTING_ORIGIN = "http://verify.invalid";
@@ -150,14 +151,15 @@ function isRateLimited(ip: string): boolean {
   return entry.count > MAX_ATTEMPTS;
 }
 
-export function authRoutes(deps: ApiDeps): Hono {
+export function authRoutes(deps: ApiDeps, trustedProxyRanges: readonly string[] = []): Hono {
   const app = new Hono();
+  const trustedProxies = trustedProxyRanges.length
+    ? new TrustedProxies(trustedProxyRanges)
+    : undefined;
 
   app.post("/auth/login", async (c) => {
-    const ip =
-      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
-      c.req.header("x-real-ip") ||
-      "unknown";
+    const forwardedFor = c.req.header("x-forwarded-for");
+    const ip = loginClientAddress(forwardedFor, c.req.header("x-real-ip"), trustedProxies);
 
     if (isRateLimited(ip)) {
       return c.json({ error: "Too many login attempts. Try again later." }, 429);

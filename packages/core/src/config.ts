@@ -2,6 +2,7 @@ import "dotenv/config";
 import { z } from "zod";
 import { DEFAULT_SQLITE_PATH } from "./db/index.js";
 import { localTelemetryConfigSchema, localTelemetryRawConfig } from "./local-telemetry/config.js";
+import { parseTrustedProxyRanges } from "./lib/trusted-proxies.js";
 
 /**
  * A relay drain URL must be a parseable ws/wss URL pointing at a `/c/{mailboxId}`
@@ -117,6 +118,22 @@ const configSchema = z.object({
       postgresConnectionString: z.string(),
     }),
   ]),
+
+  // Proxy ranges allowed to pass X-Forwarded-For through to the internal API.
+  trustedProxies: z
+    .string()
+    .transform((value, ctx) => {
+      try {
+        return parseTrustedProxyRanges(value);
+      } catch (error) {
+        ctx.addIssue({
+          code: "custom",
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return z.NEVER;
+      }
+    })
+    .optional(),
 
   // Web server
   webServer: z
@@ -299,6 +316,10 @@ function envToRawConfig(env: NodeJS.ProcessEnv): Record<string, unknown> {
       ...(env.SQLITE_PATH && { sqlitePath: env.SQLITE_PATH }),
       ...(env.SQLITE_ENCRYPTION_KEY && { encryptionKey: env.SQLITE_ENCRYPTION_KEY }),
     };
+  }
+
+  if (env.ROME_TRUSTED_PROXIES !== undefined) {
+    raw.trustedProxies = env.ROME_TRUSTED_PROXIES;
   }
 
   // Web server (always provide object so inner defaults are applied)
